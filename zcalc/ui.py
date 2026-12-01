@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .engine import C0, COPPER_CONDUCTIVITY_S_M, Geometry, analyze, synthesize_width
+from .engine import C0, COPPER_CONDUCTIVITY_S_M, Geometry, analyze, synthesize_angle, synthesize_width
 from .materials import Conductor, load_material_library, manual_material
 from .touchstone import PAIRS, PORT_ORDERS, save_touchstone
 from .visuals import (KINDS, METRICS, WARNINGS, PlotWidget, Section, SectionWidget, Snapshot,
@@ -426,9 +426,9 @@ class Calculation(QThread):
     ready = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, inputs, target, parent):
+    def __init__(self, inputs, target, mode, parent):
         super().__init__(parent)
-        self.inputs, self.target = inputs, target
+        self.inputs, self.target, self.mode = inputs, target, mode
 
     def run(self):
         try:
@@ -436,13 +436,18 @@ class Calculation(QThread):
             geom = p["geometry"]
             index = int(np.argmin(abs(p["freq_hz"] - p["design_hz"])))
             props = [p[key] for key in ("bottom_er", "bottom_df", "top_er", "top_df")]
-            if self.target is not None:
+            if self.mode == "width":
                 width = synthesize_width(geom, self.target, p["design_hz"], *(v[index] for v in props),
                                          conductivity_s_m=p["conductivity_s_m"])
                 geom = replace(geom, width_um=width)
+            elif self.mode == "angle":
+                angle = synthesize_angle(geom, self.target, p["design_hz"], *(v[index] for v in props),
+                                         conductivity_s_m=p["conductivity_s_m"])
+                geom = replace(geom, angle_deg=angle)
             result = analyze(geom, p["freq_hz"], *props, p["length_m"], p["reference_ohm"],
                              conductivity_s_m=p["conductivity_s_m"])
-            self.ready.emit(Snapshot(**{**p, "geometry": geom}, result=result, target_ohm=self.target))
+            self.ready.emit(Snapshot(**{**p, "geometry": geom}, result=result, target_ohm=self.target,
+                                     synthesis=self.mode))
         except Exception as exc:
             self.failed.emit(str(exc) or type(exc).__name__)
 
@@ -564,7 +569,9 @@ class Window(QMainWindow):
             self.kind.addItem(name, key)
         self.mode = QComboBox()
         self.mode.setAccessibleName("계산 방식")
-        self.mode.addItems(["치수 → 임피던스", "목표 임피던스 → 선폭"])
+        for key, text in ((None, "치수 → 임피던스"), ("width", "목표 임피던스 → 선폭"),
+                          ("angle", "목표 임피던스 → 측벽 각도")):
+            self.mode.addItem(text, key)
         choices = form()
         choices.addRow("구조", self.kind)
         choices.addRow("계산 방식", self.mode)
@@ -586,7 +593,6 @@ class Window(QMainWindow):
         self.add_field(self.layer_form, "bottom_um", "하부 유전체 H₁ (µm)", 100)
         self.add_field(self.layer_form, "top_um", "상부 유전체 H₂ (µm)", 100)
         self.shield = QCheckBox("동일층 양측 접지 실드")
-        self.fields["angle_deg"].setToolTip("기판 면 기준 45–90°. 90°는 직사각형 도선입니다.")
         stack_layout.addWidget(self.shield)
         self.shield_form = form()
         stack_layout.addLayout(self.shield_form)
@@ -743,11 +749,16 @@ class Window(QMainWindow):
         self.mark_dirty()
 
     def mode_changed(self):
-        inverse = self.mode.currentIndex() == 1
-        self.geo_form.setRowVisible(self.fields["target"], inverse)
-        self.fields["width_um"].setEnabled(not inverse)
-        self.fields["width_um"].setToolTip("목표 임피던스에서 계산해 채웁니다." if inverse else "")
-        self.run_button.setText("목표 선폭 계산" if inverse else "임피던스 계산")
+        mode = self.mode.currentData()
+        self.geo_form.setRowVisible(self.fields["target"], mode is not None)
+        self.fields["width_um"].setEnabled(mode != "width")
+        self.fields["width_um"].setToolTip("목표 임피던스에서 계산해 채웁니다." if mode == "width" else "")
+        self.fields["angle_deg"].setEnabled(mode != "angle")
+        self.fields["angle_deg"].setToolTip(
+            "목표 임피던스에서 계산해 채웁니다." if mode == "angle"
+            else "기판 면 기준 45–90°. 90°는 직사각형 도선입니다.")
+        self.run_button.setText({None: "임피던스 계산", "width": "목표 선폭 계산",
+                                 "angle": "측벽 각도 계산"}[mode])
         self.mark_dirty()
 
     def set_status(self, message, error=False):
@@ -757,8 +768,7 @@ class Window(QMainWindow):
     def active_fields(self):
         """Keys of the fields the current structure and mode actually use."""
         kind = self.kind.currentData()
-        inverse = self.mode.currentIndex() == 1
-        unused = {"width_um" if inverse else "target"}
+        unused = {{None: "target", "width": "width_um", "angle": "angle_deg"}[self.mode.currentData()]}
         if "coupled" not in kind:
             unused.add("gap_um")
         if "stripline" not in kind:
@@ -794,7 +804,7 @@ class Window(QMainWindow):
                 editor.mark()
             names.append(editor.preview())
         (bottom_name, bottom_er), (top_name, top_er) = names
-        inverse = self.mode.currentIndex() == 1
+        mode = self.mode.currentData()
         try:
             conductor_name, sigma, temp = self.conductor.selection()
         except InputError:
@@ -802,9 +812,10 @@ class Window(QMainWindow):
         flag(self.conductor.sigma, "invalid", sigma is None)
         self.section.set_section(Section(geometry, bottom_name, top_name if strip else "공기",
                                          bottom_er, top_er if strip else 1.0,
-                                         width_known=not inverse, conductor_name=conductor_name,
+                                         width_known=mode != "width", angle_known=mode != "angle",
+                                         conductor_name=conductor_name,
                                          conductivity_s_m=sigma, conductor_temperature_c=temp))
-        self.section_ok = geometry_ok and not inverse and geometry.top_width_um > 0
+        self.section_ok = geometry_ok and mode is None and geometry.top_width_um > 0
 
     def set_dirty(self, dirty):
         """Track whether the displayed results still belong to the current inputs."""
@@ -857,9 +868,10 @@ class Window(QMainWindow):
             return number(self.fields[key], RULES[key])
         kind = self.kind.currentData()
         pair, strip = "coupled" in kind, "stripline" in kind
-        inverse = self.mode.currentIndex() == 1
-        geometry = Geometry(kind=kind, width_um=value("width_um") if not inverse else 180.0,
-                            thickness_um=value("thickness_um"), angle_deg=value("angle_deg"),
+        mode = self.mode.currentData()
+        geometry = Geometry(kind=kind, width_um=180.0 if mode == "width" else value("width_um"),
+                            thickness_um=value("thickness_um"),
+                            angle_deg=90.0 if mode == "angle" else value("angle_deg"),
                             bottom_um=value("bottom_um"), top_um=value("top_um") if strip else 100.0,
                             gap_um=value("gap_um") if pair else 120.0, shield=self.shield.isChecked(),
                             clearance_um=value("clearance_um") if self.shield.isChecked() else 150.0)
@@ -870,7 +882,7 @@ class Window(QMainWindow):
             raise InputError(self.fields["design"], "설계 주파수를 시작과 종료 주파수 사이로 지정하세요.")
         length_m = value("length") / 1000
         reference = value("reference")
-        target = value("target") if inverse else None
+        target = value("target") if mode is not None else None
         conductor_name, sigma, temp = self.conductor.selection()
         # Include material breakpoints; both axes of the graphs need their own even spacing.
         points = [np.geomspace(start, stop, 321), [design]]
@@ -899,7 +911,7 @@ class Window(QMainWindow):
         return dict(geometry=geometry, freq_hz=freq, bottom_name=bn, bottom_er=be, bottom_df=bd,
                     top_name=tn, top_er=te, top_df=td, length_m=length_m,
                     reference_ohm=reference, design_hz=design, conductor_name=conductor_name,
-                    conductivity_s_m=sigma, conductor_temperature_c=temp), target
+                    conductivity_s_m=sigma, conductor_temperature_c=temp), target, mode
 
     def show_field(self, widget):
         """Bring an input with unusable text into view and focus it."""
@@ -914,7 +926,7 @@ class Window(QMainWindow):
         if self.job is not None:
             return
         try:
-            inputs, target = self.read_inputs()
+            inputs, target, mode = self.read_inputs()
         except InputError as exc:
             self.set_status(str(exc), True)
             self.show_field(exc.widget)
@@ -922,7 +934,7 @@ class Window(QMainWindow):
         except ValueError as exc:
             self.set_status(str(exc), True)
             return
-        self.job = Calculation(inputs, target, self)
+        self.job = Calculation(inputs, target, mode, self)
         self.job.ready.connect(self.display_result)
         self.job.failed.connect(lambda message: self.set_status(message, True))
         self.job.finished.connect(self.calculation_finished)
@@ -930,12 +942,16 @@ class Window(QMainWindow):
         self.editing = self.focusWidget()
         self.sidebar.setEnabled(False)
         self.update_exports()
-        self.set_status("설계 주파수에서 목표 선폭을 찾는 중…" if target is not None else "단면 전계와 주파수 응답 계산 중…")
+        self.set_status({"width": "설계 주파수에서 목표 선폭을 찾는 중…",
+                         "angle": "설계 주파수에서 목표 측벽 각도를 찾는 중…"}.get(
+            mode, "단면 전계와 주파수 응답 계산 중…"))
         self.job.start()
 
     def display_result(self, snap):
         self.snapshot = snap
-        if snap.target_ohm is not None:
+        if snap.synthesis == "angle":
+            self.fields["angle_deg"].setText(f"{snap.geometry.angle_deg:.8g}")
+        elif snap.target_ohm is not None:
             self.fields["width_um"].setText(f"{snap.geometry.width_um:.8g}")
         self.section.set_section(snap.section)
         self.section_ok = True
@@ -954,7 +970,9 @@ class Window(QMainWindow):
             widget.setToolTip(text)
         self.condition.setText(f"{snap.design_hz / 1e9:g} GHz   ·   {snap.length_m * 1000:g} mm")
         conditions = [WARNINGS[key][0] for key in r.warnings if key in WARNINGS]
-        self.set_status("   ·   ".join([KINDS[snap.geometry.kind], f"선폭 {snap.geometry.width_um:.5g} µm",
+        solved = (f"측벽 각도 {snap.geometry.angle_deg:.5g}°" if snap.synthesis == "angle"
+                  else f"선폭 {snap.geometry.width_um:.5g} µm")
+        self.set_status("   ·   ".join([KINDS[snap.geometry.kind], solved,
                         f"{snap.reference_ohm:g} Ω 포트", *conditions, "계산 완료"]), bool(conditions))
 
     def calculation_finished(self):

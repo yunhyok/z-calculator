@@ -57,6 +57,8 @@ class VisualTests(unittest.TestCase):
                 replace(s, conductivity_s_m=conductivity)
         with self.assertRaises(ValueError):
             replace(s, conductor_temperature_c=np.nan)
+        with self.assertRaises(ValueError):
+            replace(s, synthesis="unknown")
 
     def test_conductor_metadata_defaults_and_section_propagation(self):
         s = snapshot()
@@ -160,12 +162,16 @@ class VisualTests(unittest.TestCase):
     def test_section_is_drawn_from_inputs_without_a_result(self):
         section = Section(Geometry(kind="coupled_microstrip", shield=True), "직접 입력", "공기", 4.2, 1.0)
         pending = replace(section, width_known=False, bottom_er=None)
+        pending_angle = replace(section, angle_known=False)
         self.assertNotEqual(_image(section, "section"), _image(pending, "section"))
+        self.assertNotEqual(_image(section, "section"), _image(pending_angle, "section"))
         self.assertEqual(_image(snapshot(), "section"), _image(snapshot().section, "section"))
         widget = SectionWidget()
         widget.resize(550, 210)
         blank = widget.grab().toImage()
         widget.set_section(pending)
+        self.assertNotEqual(widget.grab().toImage(), blank)
+        widget.set_section(pending_angle)
         self.assertNotEqual(widget.grab().toImage(), blank)
         widget.close()
 

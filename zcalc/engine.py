@@ -526,3 +526,39 @@ def synthesize_width(geometry: Geometry, target_ohm: float, frequency_hz: float,
     if abs(error(width)) > max(0.05, target_ohm * 0.002):
         raise ValueError("선폭 역산 결과가 목표 임피던스 허용차를 만족하지 못했습니다.")
     return float(width)
+
+
+def synthesize_angle(geometry: Geometry, target_ohm: float, frequency_hz: float,
+                     bottom_er=4.2, bottom_df=0.02, top_er=4.2, top_df=0.02,
+                     *, conductivity_s_m=COPPER_CONDUCTIVITY_S_M) -> float:
+    """Return sidewall angle in degrees (45-90) matching Re(lossy Zc) at one design frequency.
+
+    Bottom width, gap, thickness, height and shield clearance remain fixed. The
+    result is reanalyzed and must agree within 0.2% (or 0.05 ohm).
+    """
+    # A seed angle need not be manufacturable: angle is the quantity being solved.
+    replace(geometry, angle_deg=90.0).validate()
+    if not np.isfinite(target_ohm) or target_ohm <= 0:
+        raise ValueError("목표 임피던스: 0보다 큰 값을 입력하세요.")
+    _resistivity(conductivity_s_m)
+    min_top = max(1e-6, geometry.width_um * 1e-5) * 1.1
+    lo = max(45.0, math.degrees(math.atan2(2 * geometry.thickness_um, geometry.width_um - min_top)))
+    hi = 90.0
+    if not lo < hi:
+        raise ValueError("도선 두께에 비해 하부 선폭이 좁아 탐색 가능한 측벽 각도 범위가 없습니다.")
+
+    def error(angle):
+        result = analyze(replace(geometry, angle_deg=float(angle)), [frequency_hz],
+                         bottom_er, bottom_df, top_er, top_df, length_m=0, ports=False,
+                         conductivity_s_m=conductivity_s_m)
+        return float(result.impedance_ohm[0] - target_ohm)
+
+    elo, ehi = error(lo), error(hi)
+    if elo * ehi > 0:
+        z_low, z_high = sorted((elo + target_ohm, ehi + target_ohm))
+        raise ValueError(f"목표 임피던스가 측벽 각도 탐색 범위 밖입니다. 각도 {lo:.4g}°–{hi:.4g}°에서 "
+                         f"{z_low:.4g}–{z_high:.4g} Ω만 얻을 수 있습니다.")
+    angle = brentq(error, lo, hi, xtol=min(1e-4, (hi - lo) * 1e-4), rtol=1e-6)
+    if abs(error(angle)) > max(0.05, target_ohm * 0.002):
+        raise ValueError("측벽 각도 역산 결과가 목표 임피던스 허용차를 만족하지 못했습니다.")
+    return float(angle)

@@ -154,7 +154,49 @@ class DesktopWorkflow(unittest.TestCase):
         self.assertTrue(window.section_save.isEnabled())
         window.mode.setCurrentIndex(1)
         self.assertFalse(window.section.section.width_known)
+        self.assertTrue(window.section.section.angle_known)
         self.assertFalse(window.section_save.isEnabled())
+        self.select(window.mode, "angle")
+        self.assertTrue(window.section.section.width_known)
+        self.assertFalse(window.section.section.angle_known)
+        self.assertFalse(window.section_save.isEnabled())
+
+    def test_angle_synthesis_workflow_and_report(self):
+        window = self.window
+        window.fields["width_um"].setText("180")
+        window.fields["thickness_um"].setText("35")
+        window.fields["bottom_um"].setText("100")
+        window.fields["target"].setText("50")
+        window.fields["angle_deg"].setText("bad")
+        self.select(window.mode, "angle")
+        self.assertFalse(window.fields["angle_deg"].isEnabled())
+        self.assertTrue(window.fields["width_um"].isEnabled())
+        self.assertFalse(window.fields["angle_deg"].property("invalid"))
+        self.calculate()
+        snap = window.snapshot
+        design = list(snap.freq_hz).index(snap.design_hz)
+        self.assertEqual(snap.synthesis, "angle")
+        self.assertEqual(snap.geometry.width_um, 180)
+        self.assertTrue(45 <= snap.geometry.angle_deg <= 90)
+        self.assertAlmostEqual(snap.result.impedance_ohm[design], 50, delta=0.05)
+        solved_text = window.fields["angle_deg"].text()
+        self.assertAlmostEqual(float(solved_text), snap.geometry.angle_deg, places=4)
+        self.assertTrue(window.section.section.angle_known)
+        self.assertIn("측벽 각도", window.status.text())
+        slides = Presentation(self.save("angle-report.pptx", True)).slides
+        self.assertTrue(any("측벽 각도 역산 · 목표 50 Ω" in shape.text
+                            for shape in slides[0].shapes if shape.has_text_frame))
+        # Out-of-range target reports an error without overwriting the solved angle.
+        window.fields["target"].setText("20")
+        window.calculate()
+        deadline = time.monotonic() + 30
+        while window.job is not None and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertIsNone(window.job)
+        self.assertIn("측벽 각도 탐색 범위 밖", window.status.text())
+        self.assertTrue(window.status.property("error"))
+        self.assertEqual(window.fields["angle_deg"].text(), solved_text)
 
     def test_library_values_stay_editable(self):
         window, editor = self.window, self.window.bottom

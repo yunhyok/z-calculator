@@ -8,7 +8,7 @@ import numpy as np
 from scipy.special import ellipk
 
 from zcalc.engine import (C0, COPPER_RHO, COPPER_CONDUCTIVITY_S_M, EPS0, MU0, Geometry, KINDS, WARNINGS,
-                          analyze, synthesize_width)
+                          analyze, synthesize_angle, synthesize_width)
 
 
 def hammerstad_jensen_zero_thickness(u, er):
@@ -374,6 +374,36 @@ class EngineTests(unittest.TestCase):
                 width = synthesize_width(g, target, 1e9, 4, 0.02, 3, 0.01)
                 actual = analyze(replace(g, width_um=width), [1e9], 4, 0.02, 3, 0.01)
                 self.assertLess(abs(actual.impedance_ohm[0] - target), 0.05)
+
+    def test_angle_synthesis_reanalyzes_all_four_modes_and_edges(self):
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                g = Geometry(kind=kind, width_um=120, thickness_um=35, shield=True, clearance_um=150, angle_deg=65)
+                target = float(analyze(g, [1e9], 4, 0.02, 3, 0.01).impedance_ohm[0])
+                angle = synthesize_angle(replace(g, angle_deg=90), target, 1e9, 4, 0.02, 3, 0.01)
+                self.assertAlmostEqual(angle, 65, delta=0.1)
+                actual = analyze(replace(g, angle_deg=angle), [1e9], 4, 0.02, 3, 0.01)
+                self.assertLess(abs(actual.impedance_ohm[0] - target), 0.05)
+        # Conductivity affects angle synthesis, just like width synthesis.
+        poor_geom = Geometry(width_um=120, thickness_um=35, angle_deg=65)
+        poor_target = float(analyze(poor_geom, [1e9], 4, 0, conductivity_s_m=1e6).impedance_ohm[0])
+        poor_angle = synthesize_angle(replace(poor_geom, angle_deg=90), poor_target, 1e9, 4, 0,
+                                      conductivity_s_m=1e6)
+        self.assertAlmostEqual(poor_angle, 65, delta=0.1)
+        # Narrow trace where 45 deg has no remaining top width: lower bound rises above 45 deg,
+        # and an unmanufacturable seed angle is ignored.
+        narrow = Geometry(width_um=50, thickness_um=35, bottom_um=100, angle_deg=70)
+        narrow_target = float(analyze(narrow, [1e9], 4.2, 0.018).impedance_ohm[0])
+        solved = synthesize_angle(replace(narrow, angle_deg=45), narrow_target, 1e9, 4.2, 0.018)
+        self.assertAlmostEqual(solved, 70, delta=0.1)
+        # Out-of-range targets (below 90 deg impedance or above minimum-angle impedance) fail cleanly.
+        for out_of_range in (10, 500):
+            with self.subTest(target=out_of_range), self.assertRaisesRegex(ValueError, "측벽 각도 탐색 범위 밖"):
+                synthesize_angle(narrow, out_of_range, 1e9, 4.2, 0.018)
+        with self.assertRaisesRegex(ValueError, "목표 임피던스"):
+            synthesize_angle(narrow, 0, 1e9)
+        with self.assertRaisesRegex(ValueError, "전도율"):
+            synthesize_angle(narrow, narrow_target, 1e9, conductivity_s_m=0)
 
     def test_far_shield_and_unmanufacturable_synthesis_seed(self):
         # Previously a shield beyond the open-domain boundary reversed the mesh.

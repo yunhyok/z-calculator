@@ -69,6 +69,7 @@ class Section:
     conductor_name: str = "구리"
     conductivity_s_m: float | None = COPPER_CONDUCTIVITY_S_M
     conductor_temperature_c: float | None = 20.0
+    angle_known: bool = True  # False while the sidewall angle still has to be synthesized
 
 
 @dataclass
@@ -89,8 +90,11 @@ class Snapshot:
     conductor_name: str = "구리"
     conductivity_s_m: float = COPPER_CONDUCTIVITY_S_M
     conductor_temperature_c: float | None = 20.0
+    synthesis: str | None = None
 
     def __post_init__(self):
+        if self.synthesis not in (None, "width", "angle"):
+            raise ValueError(f"지원하지 않는 역산 방식입니다: {self.synthesis}")
         self.freq_hz = np.asarray(self.freq_hz, dtype=float)
         if (self.freq_hz.ndim != 1 or self.freq_hz.size < 2
                 or not np.all(np.isfinite(self.freq_hz))
@@ -356,7 +360,8 @@ class SectionWidget(_DrawingWidget):
         if stripline:
             _text(p, 3, top-4, 60, max(20, trace_top-top), f"H₂ {g.top_um:g}", 9, BLUE,
                   align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        summary = f"{width_text}   T {g.thickness_um:g}   θ {g.angle_deg:g}°"
+        angle_text = f"θ {g.angle_deg:g}°" if s.angle_known else "θ 역산"
+        summary = f"{width_text}   T {g.thickness_um:g}   {angle_text}"
         if coupled:
             summary += f"   S {g.gap_um:g}"
         if g.shield:
@@ -433,8 +438,9 @@ class SectionWidget(_DrawingWidget):
                        f"G = {g.clearance_um:g}")
         _line(p, 35, 510, 1065, 510, GRID)
         _text(p, 35, 520, 1030, 28,
-              f"두께 T = {g.thickness_um:g} µm     측벽 각도 θ = {g.angle_deg:g}°     "
-              + (f"상부 폭 = {top_width:.3g} µm" if s.width_known else "상부 폭 = 역산 예정"),
+              f"두께 T = {g.thickness_um:g} µm     "
+              + (f"측벽 각도 θ = {g.angle_deg:g}°" if s.angle_known else "측벽 각도 θ = 역산 예정") + "     "
+              + (f"상부 폭 = {top_width:.3g} µm" if s.width_known and s.angle_known else "상부 폭 = 역산 예정"),
               12, COPPER)
         description = "S: 두 도선의 하부 가장자리 간격" if coupled else "W: 도선의 하부 선폭"
         if g.shield:
@@ -939,7 +945,12 @@ def save_pptx(path: str | Path, snapshot: Snapshot, log_x: dict[str, bool] | Non
         vals = _values(s, key)
         return [_title(s, key), f"{_number(_at_design(s, vals))} {METRICS[key][1]}"]
 
-    mode = "치수 입력" if s.target_ohm is None else f"선폭 역산 · 목표 {s.target_ohm:g} Ω"
+    if s.target_ohm is None:
+        mode = "치수 입력"
+    elif s.synthesis == "angle":
+        mode = f"측벽 각도 역산 · 목표 {s.target_ohm:g} Ω"
+    else:
+        mode = f"선폭 역산 · 목표 {s.target_ohm:g} Ω"
     item = slide("01 / 전송선 계산 결과", f"{KINDS[g.kind]}  ·  {mode}  ·  {datetime.now():%Y-%m-%d %H:%M}")
     text(item, .62, 1.52, 11.8, .7, f"설계 주파수 {frequency_text(s.design_hz)}", 32, BLUE, True)
     table(item, ["계산 항목", "설계 주파수 결과"], [metric_row(key) for key in METRICS], y=2.52, h=3.35)
